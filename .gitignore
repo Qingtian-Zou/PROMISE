@@ -1,0 +1,10 @@
+__pycache__
+
+.history
+.ipynb_checkpoints
+.pytest_cache
+
+/data/
+/plans/
+/runs/
+/model_weights/

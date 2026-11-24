@@ -1,0 +1,17 @@
+scanpy
+anndata
+numpy
+pandas
+matplotlib
+torch >= 2.0.1, < 2.11 # For older GPU like Nvidia Tesla V100
+pyyaml
+pytest
+# STPath FM + Prov-Gigapath (vendored under triomics/models/stpath/) dependencies.
+torch_geometric == 2.6.1
+timm >= 1.0
+huggingface_hub >= 0.24
+h5py >= 3.0
+einops >= 0.7
+torchvision
+Pillow >= 9.0
+tqdm >= 4.0

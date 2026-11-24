@@ -1,0 +1,99 @@
+# Tri-omics FM v1 default config.
+#
+# All values are read from this file; nothing is hard-coded in modules. Override
+# any leaf from the CLI: `scripts/run_train.py --override train.epochs=5`.
+
+model:
+  D: 512                  # shared latent dim (also 256 / 128 supported for ablations)
+  enc_p_hidden: [256, 256]
+  enc_r_hidden: [256, 256]
+  dec_r_hidden: 256
+  dec_p_hidden: 256
+  dropout: 0.1            # feature dropout in encoders + decoder trunks (0.0 = off)
+
+loss:
+  lambda_R_NB: 1.0
+  lambda_P_NB: 1.0
+  lambda_align: 0.5
+
+  tau_init: 0.07          # SimCLR-conventional τ; the param is log(1/0.07)
+  theta_min: 1.0e-4
+
+train:
+  device: cuda            # shared by training and STPath embedding computation; auto CPU fallback if CUDA is unavailable
+  optimizer: adamw
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  betas: [0.9, 0.999]
+  batch_size: 256         # the model is tiny + data is in memory; raising this (e.g. 1024-4096)
+                          # improves GPU utilization — scale lr accordingly when you do
+  epochs: 200
+  num_workers: 2          # >0 overlaps the sparse-RNA densify with GPU compute
+  persistent_workers: true  # keep workers alive across epochs (only used when num_workers>0)
+  prefetch_factor: 2        # batches prefetched per worker (only used when num_workers>0)
+  amp: true               # bf16 autocast on CUDA (no GradScaler needed); minor numeric drift
+  lr_scale_by_world_size: false  # under torchrun DDP, multiply lr by #GPUs (linear scaling)
+  grad_clip_norm: 1.0
+  modality_dropout_p: 0.30  # split as drop_ri / drop_p / drop_r in equal thirds; rest is joint
+  # Overfitting controls (all optional; absent keys reproduce the prior behavior —
+  # run snapshots under runs/*/config.yaml predate these and load via .get() defaults):
+  lr_schedule: cosine       # none | cosine — cosine decays lr to min_lr with warmup
+  warmup_epochs: 5          # linear lr warmup over the first N epochs (0 = none)
+  min_lr: 1.0e-4            # cosine floor (~10% of lr=1e-3)
+  early_stopping_patience: 20   # stop after N val checks w/o improvement (0 = disabled)
+  early_stopping_min_delta: 0.0  # min val-loss decrease to count as an improvement
+  seed: 0
+  val_every_epochs: 1
+  log_every_steps: 50
+
+data:
+  # Folders of raw per-sample h5ad (from scripts/convert_to_h5ad.py). Every
+  # *.h5ad in a folder is a sample (library_id = filename stem); its modalities
+  # (rna / protein / joint) are auto-detected. Train samples must have both rna
+  # and protein; test samples need at least one of rna/protein. `joint` is on
+  # iff a joint.npz cache exists (an h5ad that has an image but no cache is an
+  # error — run scripts/compute_joint_embeddings.py).
+  train_folder: data/human_train       # required; per-sample train/val split via val_frac
+  test_folder: data/human_test         # optional; omit / empty -> no held-out test
+  embeddings_cache_root: data/embeddings  # joint.npz + gigapath_features.h5 cache (keyed by library_id)
+  stats_path: data/stats/preproc_stats.npz
+  val_frac: 0.10
+  rna_hvg_n: null         # null = keep every gene in (var ∩ STPath vocab); int = top-N highest-variation-gene
+  # Optional escape hatch: force a discovered sample to a subset of its detected
+  # modalities (may only drop modalities, never add one the data lacks).
+  #   modality_overrides:
+  #     Human_CITEseq_Sample: [rna, protein]
+  # modality_overrides: {
+  #   GSE198353_mmtv_pymt: [rna, protein],
+  #   GSE198353_spleen_rep_1: [rna, protein],
+  #   GSE198353_spleen_rep_2: [rna, protein],
+  # }
+  # The frozen STPath FM (used by scripts/compute_joint_embeddings.py before stats
+  # / training) needs no config: weights load from model_weights/stpath, tech_type
+  # is Visium, the device follows train.device, and organ_type is auto-derived from
+  # each library_id (leftmost organ word wins; falls back to "Others" with a
+  # warning). For typo/abbrev/non-English word, or whose name contains several organ
+  # words, pin it explicitly as below:
+  #   organ_overrides:
+  #     Human_Tonsil_RNA-Protein-HE: Others
+  #     Human_Liver_Breast_Metastasis: Liver
+  # Acceptable organ types:
+  # "Spinal cord", "Brain", "Breast", "Bowel", "Skin", "Heart", "Kidney", "Prostate",
+  # "Lung", "Liver", "Uterus", "Bone", "Muscle", "Eye", "Pancreas", "Mouth", "Ovary",
+  # "Glioma", "Glioblastoma", "Stomach", "Colon", "Others"
+
+# Gigapath tile encoder (frozen, Prov-Gigapath). Used by
+# scripts/compute_joint_embeddings.py when a per-sample gigapath_features.h5
+# sidecar is missing. Device is inherited from train.device.
+gigapath:
+  batch_size: 32
+  num_workers: 2
+  precision: fp16          # 'fp16' enables CUDA autocast for ~2x speedup
+  # Optional per-library override: point at a fullres microscope TIFF to
+  # bypass the hires PNG fallback. Keys are library_ids; null means
+  # auto-discover the spatial/ folder from the h5ad metadata.
+  fullres_images: {}
+
+run:
+  out_dir: runs/triomics_v1
+  ckpt_every_epochs: 0 # use 0 to disable
