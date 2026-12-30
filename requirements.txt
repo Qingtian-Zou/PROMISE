@@ -1,7 +1,7 @@
 scanpy
 anndata
 numpy
-pandas
+pandas<3
 matplotlib
 torch >= 2.0.1, < 2.11 # For older GPU like Nvidia Tesla V100
 pyyaml

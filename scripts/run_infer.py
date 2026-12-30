@@ -41,6 +41,7 @@ authoritative, perfectly-aligned labels.
 from __future__ import annotations
 
 import argparse
+import gc
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -366,18 +367,39 @@ def run_inference(
     has_p = protein_raw is not None
     has_r = rna_raw is not None
 
-    if has_ri:
-        joint_std = apply_standardize_joint(joint, stats)
-    if has_p:
-        protein_std = apply_standardize_protein(protein_raw, stats, protein_present)
-    if has_r:
-        rna_std = apply_standardize_rna(rna_raw, stats, rna_present)
+    # (A) Library sizes are pure per-row reductions, independent of how the rows
+    # are later chunked, so compute them once for ALL rows here — same expression
+    # and dtype conversions as before (sum over the feature axis -> float32),
+    # which is bitwise-identical because each row reduces independently — and
+    # index [start:end] per batch inside the loop instead of rescanning slices.
+    lib_r_np = (
+        rna_raw.sum(axis=1, keepdims=True).astype(np.float32) if has_r else None
+    )
+    lib_p_np = (
+        protein_raw.sum(axis=1, keepdims=True).astype(np.float32) if has_p else None
+    )
+
+    # (B) The standardized inputs are no longer precomputed for the full matrix:
+    # apply_standardize_* is row-wise/elementwise with fixed column stats, so
+    # standardizing each batch slice yields bitwise-identical values while one
+    # fewer full-width f32 copy stays resident for the whole run. The raw arrays
+    # (joint / protein_raw / rna_raw) MUST stay alive through the loop — they
+    # feed the per-batch standardization below; releasing them here is neither
+    # possible nor safe within this file's scope.
 
     out = InferOutputs()
-    chunks: dict[str, list[np.ndarray]] = {}
+    buffers: dict[str, np.ndarray] = {}
 
-    def stash(name: str, arr: torch.Tensor) -> None:
-        chunks.setdefault(name, []).append(arr.detach().cpu().numpy())
+    def stash(name: str, arr: torch.Tensor, start: int, end: int) -> None:
+        buf = buffers.get(name)
+        if buf is None:
+            # (C) First use of this name: allocate the single full n x width f32
+            # output array lazily, then slice-fill it every batch. Replaces the
+            # old per-batch chunk list + final np.concatenate, which briefly
+            # doubled peak by materializing a second full-size copy at write time.
+            buf = np.zeros((n,) + tuple(arr.shape[1:]), dtype=np.float32)
+            buffers[name] = buf
+        buf[start:end] = arr.detach().cpu().numpy()
 
     def _emit(
         decoder,
@@ -392,63 +414,85 @@ def run_inference(
         if not is_self and not include_cross:
             return
         mu = decoder(z).mu
-        stash(f"{target}_from_{source}", (lib * mu) if lib is not None else mu)
+        stash(
+            f"{target}_from_{source}",
+            (lib * mu) if lib is not None else mu,
+            start,
+            end,
+        )
+
+    # (F) The per-batch feature masks are one constant row vector broadcast to
+    # every batch row, so allocate a single reusable max-batch-sized copy up
+    # front instead of a fresh B×vocab bool array each iteration. Every row of
+    # the buffer already holds the identical values, so slicing [:end - start]
+    # reproduces today's per-iteration broadcast exactly; the encoders consume
+    # feat_mask immediately (no retention), so sharing it across iterations is
+    # safe.
+    p_mask_buf = None
+    if has_p and protein_present is not None:
+        p_mask_buf = np.broadcast_to(
+            protein_present,
+            (max(min(batch_size, n), 0), protein_present.shape[0]),
+        ).copy()
+    r_mask_buf = None
+    if has_r and rna_present is not None:
+        r_mask_buf = np.broadcast_to(
+            rna_present,
+            (max(min(batch_size, n), 0), rna_present.shape[0]),
+        ).copy()
 
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
         lib_r = None
         if has_r:
-            lib_r = torch.from_numpy(
-                rna_raw[start:end].sum(axis=-1, keepdims=True).astype(np.float32)
-            ).to(device)
+            lib_r = torch.from_numpy(lib_r_np[start:end]).to(device)
         lib_p = None
         if has_p:
-            lib_p = torch.from_numpy(
-                protein_raw[start:end].sum(axis=-1, keepdims=True).astype(np.float32)
-            ).to(device)
+            lib_p = torch.from_numpy(lib_p_np[start:end]).to(device)
 
         if has_ri:
-            j_t = torch.from_numpy(joint_std[start:end]).to(device)
+            j_t = torch.from_numpy(apply_standardize_joint(joint[start:end], stats)).to(device)
             z_ri, zhat_ri = model.encode_ri(j_t)
             if include_latents:
-                stash("z_ri", z_ri)
-                stash("zhat_ri", zhat_ri)
+                stash("z_ri", z_ri, start, end)
+                stash("zhat_ri", zhat_ri, start, end)
             # RI sources both RNA (cross) and Protein (cross).
             _emit(model.dec_r, lib_r, "r", z_ri, source="ri", is_self=False)
             _emit(model.dec_p, lib_p, "p", z_ri, source="ri", is_self=False)
         if has_p:
-            p_t = torch.from_numpy(protein_std[start:end]).to(device)
+            p_t = torch.from_numpy(
+                apply_standardize_protein(protein_raw[start:end], stats, protein_present)
+            ).to(device)
             p_mask_t = None
-            if protein_present is not None:
-                p_mask_np = np.broadcast_to(
-                    protein_present, (end - start, protein_present.shape[0])
-                ).copy()
-                p_mask_t = torch.from_numpy(p_mask_np).to(device)
+            if p_mask_buf is not None:
+                p_mask_t = torch.from_numpy(p_mask_buf[:end - start]).to(device)
             z_p, zhat_p = model.encode_p(p_t, p_mask_t)
             if include_latents:
-                stash("z_p", z_p)
-                stash("zhat_p", zhat_p)
+                stash("z_p", z_p, start, end)
+                stash("zhat_p", zhat_p, start, end)
             # P sources RNA (cross) and Protein (self).
             _emit(model.dec_r, lib_r, "r", z_p, source="p", is_self=False)
             _emit(model.dec_p, lib_p, "p", z_p, source="p", is_self=True)
         if has_r:
-            r_t = torch.from_numpy(rna_std[start:end]).to(device)
+            r_t = torch.from_numpy(
+                apply_standardize_rna(rna_raw[start:end], stats, rna_present)
+            ).to(device)
             mask_t = None
-            if rna_present is not None:
-                mask_np = np.broadcast_to(
-                    rna_present, (end - start, rna_present.shape[0])
-                ).copy()
-                mask_t = torch.from_numpy(mask_np).to(device)
+            if r_mask_buf is not None:
+                mask_t = torch.from_numpy(r_mask_buf[:end - start]).to(device)
             z_r, zhat_r = model.encode_r(r_t, mask_t)
             if include_latents:
-                stash("z_r", z_r)
-                stash("zhat_r", zhat_r)
+                stash("z_r", z_r, start, end)
+                stash("zhat_r", zhat_r, start, end)
             # R sources RNA (self) and Protein (cross).
             _emit(model.dec_r, lib_r, "r", z_r, source="r", is_self=True)
             _emit(model.dec_p, lib_p, "p", z_r, source="r", is_self=False)
 
-    for name, parts in chunks.items():
-        setattr(out, name, np.concatenate(parts, axis=0).astype(np.float32))
+    # Fill InferOutputs from the single preallocated arrays directly — dict
+    # iteration order matches the old chunks insertion order (first stash wins),
+    # so attribute-fill and all_named_arrays() ordering semantics are unchanged.
+    for name, buf in buffers.items():
+        setattr(out, name, buf)
 
     if include_cross or include_self:
         out.rna_scale = "counts" if has_r else "mu_relative"
@@ -684,6 +728,11 @@ def main() -> int:
         protein_present=inputs.protein_present,
     )
 
+    # Snapshot everything the provenance dict needs BEFORE releasing the large
+    # numeric arrays: provenance stores only strings/ints/bools (modalities_used
+    # is derived from the presence flags here), so building it up front keeps
+    # uns["triomics_infer"] identical while letting the big modality arrays and
+    # the model go before the write-phase peak.
     provenance = {
         "model_dir": str(model_dir),
         "ckpt_path": str(ckpt_path),
@@ -703,6 +752,19 @@ def main() -> int:
         "include_cross": bool(args.include_cross),
         "include_self": bool(args.include_self),
     }
+
+    # Drop the large per-modality arrays and the model so they do not coexist
+    # with the h5ad copy/write peak. The AnnData itself MUST stay alive:
+    # write_output carries its obs/var/uns over into the output and no streaming
+    # writer exists, so that copy is an unavoidable residual within this file's
+    # scope. Nothing after this point reads inputs' joint/protein/rna fields.
+    input_adata = inputs.adata
+    inputs.joint = None
+    inputs.protein = None
+    inputs.rna = None
+    del model, ckpt
+    gc.collect()
+
     gene_symbols = resolve_vocab_symbols(
         stats.gene_vocab,
         lambda: get_symbol2ensembl(stats.symbol2ensembl_path),
@@ -714,7 +776,7 @@ def main() -> int:
         lambda: get_symbol2ensembl(stats.symbol2ensembl_path),
     )
     write_output(
-        inputs.adata, infer_out, args.output_h5ad, provenance=provenance,
+        input_adata, infer_out, args.output_h5ad, provenance=provenance,
         gene_ids=stats.gene_vocab, gene_symbols=gene_symbols,
         protein_ids=stats.protein_vocab, protein_symbols=protein_symbols,
     )
