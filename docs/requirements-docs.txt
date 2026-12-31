@@ -1,0 +1,13 @@
+# Documentation build dependencies (Sphinx + Read the Docs theme).
+#
+# Deliberately separate from requirements.txt: this set is installed only by the
+# docs CI job, so the docs build never has to pull in torch / torch_geometric.
+# docs/conf.py must therefore stay free of any `import triomics`.
+
+sphinx >= 8.1, < 9
+sphinx-rtd-theme >= 3.0, < 4
+nbsphinx >= 0.9.5, < 0.10
+myst-parser >= 4.0, < 5
+sphinx-copybutton >= 0.5.2
+ipython >= 8.0
+pandoc

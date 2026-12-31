@@ -1,0 +1,8 @@
+# Sphinx build output
+_build/
+.autosave/
+
+# Tutorials copied in from the repo root by conf.py (_stage_tutorials).
+# The source of truth is the copy at the repository root, never this one.
+/tutorial_train_and_pred_human_tonsil.ipynb
+/tutorial_pred_with_FM.ipynb
